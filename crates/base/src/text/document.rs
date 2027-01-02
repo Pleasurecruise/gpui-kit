@@ -93,6 +93,47 @@ impl ParsedDocument {
         self.footnotes.is_some()
     }
 
+    pub(super) fn append_start(&self) -> (usize, usize) {
+        let Some((last, above)) = self.blocks.split_last() else {
+            return (0, 0);
+        };
+        // The HTML parser records no spans, so only the new text is parsed.
+        let Some(span) = last.span() else {
+            return (self.blocks.len(), self.source.len());
+        };
+        let line_start = |span: Span| {
+            self.source[..span.start]
+                .trim_end_matches([' ', '\t'])
+                .len()
+        };
+
+        let start = line_start(span);
+        let (before, line) = self.source.split_at(start);
+        if !line.contains('\n')
+            && let Some(block) = above.last()
+            && let Some(span) = block.span()
+        {
+            let line = line.trim();
+            let gap = &before[before.trim_end().len()..];
+            let may_continue = if gap.matches('\n').count() > 1 {
+                matches!(block, BlockNode::List { ordered: true, .. })
+                    && line.bytes().all(|byte| byte.is_ascii_digit())
+            } else if line.starts_with('<') {
+                line.split_once('>').is_none_or(|(_, text)| text.is_empty())
+            } else {
+                line.starts_with("```")
+                    || line.starts_with("$$")
+                    || line.chars().all(|ch| {
+                        ch.is_ascii_punctuation() || ch.is_ascii_digit() || ch.is_whitespace()
+                    })
+            };
+            if may_continue {
+                return (above.len() - 1, line_start(span));
+            }
+        }
+        (above.len(), start)
+    }
+
     /// The source a footnote link's target was drawn from, for a link to
     /// `#fragment`.
     pub(crate) fn footnote_target(&self, url: &str) -> Option<Range<usize>> {

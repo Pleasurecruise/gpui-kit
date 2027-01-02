@@ -934,7 +934,7 @@ impl RangeHighlightFrame {
 pub(super) struct LeafRemap<'a> {
     old_len: usize,
     new_len: usize,
-    /// With an append, where the block it parsed again starts: every leaf
+    /// With an append, where the blocks it parsed again start: every leaf
     /// before it is unchanged.
     tail_start: Option<usize>,
     unchanged_prefix: usize,
@@ -947,17 +947,10 @@ pub(super) struct LeafRemap<'a> {
 
 impl<'a> LeafRemap<'a> {
     /// With `tail_only`, `new` was parsed by appending to `old`, which parses
-    /// only the last block of `old` again and keeps the others as they were.
+    /// only the last blocks of `old` again and keeps the others as they were.
     pub(super) fn new(old: &'a ParsedDocument, new: &'a ParsedDocument, tail_only: bool) -> Self {
         let (old_len, new_len) = (old.source.len(), new.source.len());
-        // An append starts after the old source, and parses its last block
-        // again, or only the new text when that block has no span.
-        let tail_start = tail_only.then(|| {
-            old.blocks
-                .last()
-                .and_then(BlockNode::span)
-                .map_or(old_len, |span| span.start)
-        });
+        let tail_start = tail_only.then(|| old.append_start().1);
         let (unchanged_prefix, unchanged_suffix) = if tail_only {
             (old_len, 0)
         } else {

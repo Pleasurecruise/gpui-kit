@@ -977,8 +977,8 @@ impl TextViewState {
     /// Tell the scrollable list which blocks an append replaced, before `new`,
     /// the appended document, replaces the current one.
     ///
-    /// An append parses only the current document's last block again, so the
-    /// blocks before it keep their spans and their measured heights. Without
+    /// An append parses only the current document's last blocks again, so the
+    /// blocks before them keep their spans and their measured heights. Without
     /// this, `render_root` resets the list whenever the block count changes,
     /// which scrolled a streaming view back to the top and measured every
     /// block again on each new block. The count changes at the end: it
@@ -1809,33 +1809,16 @@ fn parse_content(
         return parse_whole_append(content, options);
     }
 
-    // Re-parse the last block together with the appended text, so a block the
+    // Re-parse the last blocks together with the appended text, so a block the
     // new text continues (an unclosed list, a fenced code block) is not split
-    // in two. A block without a span cannot be located in `source` — the HTML
-    // parser never records spans — so it is left in place and only the
-    // appended text is parsed, positioned at the end of the current source.
-    let last_span = options
-        .append
-        .then(|| {
-            content
-                .document
-                .blocks
-                .last()
-                .and_then(|block| block.span())
-        })
-        .flatten();
-
+    // in two.
+    let mut kept = 0;
     let mut source = String::new();
-    if let Some(span) = last_span {
-        node_cx.offset = span.start;
-        source.push_str(&content.document.source[span.start..]);
-        source.push_str(&options.pending_text);
-    } else {
-        if options.append {
-            node_cx.offset = content.document.source.len();
-        }
-        source.push_str(&options.pending_text);
+    if options.append {
+        (kept, node_cx.offset) = content.document.append_start();
+        source.push_str(&content.document.source[node_cx.offset..]);
     }
+    source.push_str(&options.pending_text);
 
     let new_document = match format {
         TextViewFormat::Markdown => format::markdown::parse(&source, &mut node_cx),
@@ -1850,14 +1833,11 @@ fn parse_content(
         }
         let blocks = Arc::make_mut(&mut content.document.blocks);
         let mut tail = Arc::unwrap_or_clone(new_document.blocks);
-        // Keep the same layout and selection as a full append when
-        // only a blank line was added after the last paragraph.
-        if last_span.is_some()
-            && let Some(old) = blocks.pop()
-            && content.link_refs.is_some()
-            && tail.first() == Some(&old)
-        {
-            tail[0] = old;
+        // A block that comes out as it was keeps its layout and selection.
+        for (block, old) in tail.iter_mut().zip(blocks.drain(kept..)) {
+            if block.span() == old.span() && *block == old {
+                *block = old;
+            }
         }
         blocks.extend(tail);
         content.document.source =
@@ -2721,6 +2701,60 @@ mod tests {
             "Intro with a note1 and another2.\nA paragraph.\nAfter the notes1.\n\
              The first note. ↩ ↩2\nThe second note. ↩\n"
         );
+    }
+
+    #[test]
+    fn streaming_into_the_block_above_matches_a_full_parse() {
+        let parse = |text: &str| {
+            parse_content_synchronously(TextViewFormat::Markdown, text, Arc::default()).unwrap()
+        };
+        for text in [
+            "Result:\n***Important*** note",
+            "Thanks\n#hashtag",
+            "- item\n**Note** here",
+            "1. item\n+1 more",
+            "> quote\n*still* quoted",
+            "> quote\n`still` quoted",
+            "- item\n<br>more",
+            "- item\n``` more```",
+            "a | b\n-|-\n***c*** | d",
+            "1. one\n\n2. two\n\n10. three",
+            "Above\n***\nBelow",
+            "- item\n\n2 more",
+            "    let a;\n    let b;",
+            "Text\n\n ```\n let a;\n ```",
+        ] {
+            let mut streamed = ParsedContent::default();
+            for (at, ch) in text.char_indices() {
+                let options = UpdateOptions {
+                    revision: 1,
+                    pending_text: ch.to_string(),
+                    append: true,
+                    mode: ParseMode::Compatible,
+                    markdown_extensions: Arc::default(),
+                };
+                streamed = parse_content(TextViewFormat::Markdown, streamed, &options).unwrap();
+                let end = at + ch.len_utf8();
+                assert!(streamed == parse(&text[..end]), "{:?}", &text[..end]);
+            }
+        }
+    }
+
+    #[test]
+    fn append_start_below_a_settled_line() {
+        for above in ["```\ncode\n```", "- item", "| a |\n|---|\n| 1 |", "text"] {
+            for line in ["# Title", "> quote", "+ item", "<p>text"] {
+                let source = format!("{above}\n{line}");
+                let content =
+                    parse_content_synchronously(TextViewFormat::Markdown, &source, Arc::default())
+                        .unwrap();
+                assert_eq!(
+                    content.document.append_start(),
+                    (1, above.len() + 1),
+                    "{source:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3646,6 +3680,18 @@ A [centered][g] one.
 
             // Closing the emphasis renders the tail as "a bc".
             state.update(cx, |state, cx| state.push_str("c**", cx));
+            cx.run_until_parked();
+
+            assert_eq!(painted(&state, TextLeafKey::block(0), cx), [0..5]);
+            assert_eq!(painted(&state, TextLeafKey::block(7), cx), [0..2]);
+        }
+
+        #[gpui::test]
+        fn push_str_clips_the_block_above_when_the_last_line_continues_it(cx: &mut TestAppContext) {
+            let state = state("first\n\na `b\n***", cx);
+            set(&state, [0..5, 6..10], cx).unwrap();
+
+            state.update(cx, |state, cx| state.push_str("c`", cx));
             cx.run_until_parked();
 
             assert_eq!(painted(&state, TextLeafKey::block(0), cx), [0..5]);
